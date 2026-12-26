@@ -1,26 +1,46 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --dm-canvas: #F7F8F5;
+  --dm-surface: #FFFFFF;
+  --dm-surface-subtle: #F3F5F1;
+  --dm-border: #E5E8E3;
+  --dm-border-strong: #CBD2C8;
+  --dm-accent: #165A3A;
+  --dm-accent-hover: #124A30;
+  --dm-accent-soft: #E6F0EA;
+  --dm-accent-row: #F4F9F6;
+  --dm-text-primary: #141815;
+  --dm-text-secondary: #5C655E;
+  --dm-text-muted: #7C857E;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-background: var(--dm-canvas);
+  --color-foreground: var(--dm-text-primary);
+  --color-canvas: var(--dm-canvas);
+  --color-surface: var(--dm-surface);
+  --color-border-subtle: var(--dm-border);
+  --color-accent: var(--dm-accent);
+  --color-accent-soft: var(--dm-accent-soft);
+  --color-ink-primary: var(--dm-text-primary);
+  --color-ink-secondary: var(--dm-text-secondary);
+  --font-sans: var(--font-inter), ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+html {
+  color-scheme: light;
+  scroll-behavior: smooth;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: var(--dm-canvas);
+  color: var(--dm-text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button:not(:disabled) {
+  cursor: pointer;
 }
