@@ -1,10 +1,10 @@
 import type { SearchTrack, Track, TrackPhase } from "@/lib/types/playlist";
 
 const ITUNES_SEARCH_ENDPOINT = "https://itunes.apple.com/search";
-const ITUNES_TIMEOUT_MS = 5_000;
+const ITUNES_TIMEOUT_MS = 3_500;
 const CACHE_TTL_MS = 10 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 500;
-const MAX_CONCURRENT_REQUESTS = 3;
+const MAX_CONCURRENT_REQUESTS = 6;
 
 interface ItunesRawTrack {
   trackId?: number;

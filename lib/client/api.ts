@@ -56,7 +56,9 @@ export function getFriendlyErrorCopy(error: ApiClientError): FriendlyErrorCopy {
         : " Tunggu beberapa saat lalu coba lagi ya.";
       return {
         title: "Terlalu banyak permintaan dalam waktu singkat",
-        description: `Batas permintaan sementara tercapai agar layanan tetap stabil.${waitHint}`,
+        description:
+          error.serverMessage ||
+          `Batas permintaan sementara tercapai agar layanan tetap stabil.${waitHint}`,
         canRetry: true,
       };
     }
@@ -64,6 +66,7 @@ export function getFriendlyErrorCopy(error: ApiClientError): FriendlyErrorCopy {
       return {
         title: "Kurator AI sedang sibuk atau lambat merespons",
         description:
+          error.serverMessage ||
           "Permintaan ke layanan kurasi musik sempat terputus atau melewati batas waktu. Klik Coba Lagi untuk meracik ulang.",
         canRetry: true,
       };
@@ -79,6 +82,7 @@ export function getFriendlyErrorCopy(error: ApiClientError): FriendlyErrorCopy {
       return {
         title: "Terjadi kendala di sisi server",
         description:
+          error.serverMessage ||
           "Ada gangguan tak terduga saat memproses playlist-mu. Silakan coba beberapa saat lagi.",
         canRetry: true,
       };

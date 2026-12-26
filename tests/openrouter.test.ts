@@ -19,16 +19,21 @@ describe("OpenRouter JSON extraction & free-model fallback chain", () => {
   });
 
   it("deduplicates preferred model with default free fallback chain", () => {
-    process.env.OPENROUTER_MODEL = "google/gemini-2.0-flash-exp:free";
+    process.env.OPENROUTER_MODEL = "nvidia/nemotron-3.5-super-vl:free";
     const chain = buildFreeModelChain();
-    expect(chain[0]).toBe("google/gemini-2.0-flash-exp:free");
+    expect(chain[0]).toBe("nvidia/nemotron-3.5-super-vl:free");
     expect(new Set(chain).size).toBe(chain.length);
     expect(chain).toContain("openrouter/free");
-    expect(chain).toContain("meta-llama/llama-3.3-70b-instruct:free");
+    expect(chain).toContain("google/gemma-4-26b-a4b-it:free");
   });
 
-  it("extracts JSON from raw JSON, markdown fences, and prose with nested strings", () => {
+  it("extracts JSON from raw JSON, trailing commas, markdown fences, and prose with nested strings", () => {
     expect(extractJsonFromText('{"title":"Rindu","mood":"galau"}')).toEqual({
+      title: "Rindu",
+      mood: "galau",
+    });
+
+    expect(extractJsonFromText('{"title":"Rindu","mood":"galau",}')).toEqual({
       title: "Rindu",
       mood: "galau",
     });
@@ -53,11 +58,16 @@ describe("OpenRouter JSON extraction & free-model fallback chain", () => {
     });
   });
 
-  it("falls back automatically across 404, 429, 500, timeout, and malformed JSON", async () => {
+  it("falls back automatically across 404, 429, 500, timeout, and malformed JSON while sending reasoning effort none", async () => {
     const attemptedModels: string[] = [];
+    const reasoningPayloads: unknown[] = [];
     const fetchMock = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { model: string };
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        model: string;
+        reasoning?: unknown;
+      };
       attemptedModels.push(body.model);
+      reasoningPayloads.push(body.reasoning);
 
       if (attemptedModels.length === 1) {
         return new Response("Not Found", { status: 404 });
@@ -94,24 +104,30 @@ describe("OpenRouter JSON extraction & free-model fallback chain", () => {
       schema: sampleSchema,
       models: [
         "openrouter/free",
-        "google/gemini-2.0-flash-exp:free",
-        "meta-llama/llama-3.3-70b-instruct:free",
-        "qwen/qwen-2.5-72b-instruct:free",
+        "nvidia/nemotron-3.5-super-vl:free",
+        "google/gemma-4-26b-a4b-it:free",
+        "nvidia/nemotron-3.5-lightning:free",
       ],
       fetchFn: fetchMock as unknown as typeof fetch,
     });
 
     expect(result.attempts).toBe(4);
-    expect(result.model).toBe("qwen/qwen-2.5-72b-instruct:free");
+    expect(result.model).toBe("nvidia/nemotron-3.5-lightning:free");
     expect(result.data).toEqual({
       title: "Rindu Mantan Jam 2 Pagi",
       mood: "galau",
     });
+    expect(reasoningPayloads).toEqual([
+      { effort: "none" },
+      { effort: "none" },
+      { effort: "none" },
+      { effort: "none" },
+    ]);
     expect(attemptedModels).toEqual([
       "openrouter/free",
-      "google/gemini-2.0-flash-exp:free",
-      "meta-llama/llama-3.3-70b-instruct:free",
-      "qwen/qwen-2.5-72b-instruct:free",
+      "nvidia/nemotron-3.5-super-vl:free",
+      "google/gemma-4-26b-a4b-it:free",
+      "nvidia/nemotron-3.5-lightning:free",
     ]);
   });
 
@@ -159,6 +175,49 @@ describe("OpenRouter JSON extraction & free-model fallback chain", () => {
       code: "AI_UPSTREAM_ERROR",
       status: 504,
     });
+  });
+
+  it("launches a hedged backup model when primary exceeds hedgeAfterMs and returns the fastest valid result", async () => {
+    const fetchMock = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { model: string };
+      if (body.model === "slow-model") {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            const err = new Error("Aborted");
+            err.name = "AbortError";
+            reject(err);
+          });
+        });
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            model: body.model,
+            choices: [
+              {
+                message: {
+                  content: '{"title":"Hujan Malam","mood":"galau"}',
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } }
+        )
+      );
+    });
+
+    const result = await callOpenRouterStructured({
+      messages: [{ role: "user", content: "hi" }],
+      schema: sampleSchema,
+      models: ["slow-model", "fast-hedge-model"],
+      timeoutMs: 5_000,
+      hedgeAfterMs: 30,
+      fetchFn: fetchMock as unknown as typeof fetch,
+    });
+
+    expect(result.model).toBe("fast-hedge-model");
+    expect(result.data).toEqual({ title: "Hujan Malam", mood: "galau" });
+    expect(result.attempts).toBe(2);
   });
 
   it("throws INTERNAL_ERROR when OPENROUTER_API_KEY is missing", async () => {

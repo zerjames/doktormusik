@@ -6,14 +6,13 @@ import type {
 } from "@/lib/types/playlist";
 import { normalizeEnergyValue } from "@/lib/validation/playlist";
 
-const BASE_CURATOR_SYSTEM_PROMPT = `You are doktormusik, an expert music curator fluent in Indonesian and English music culture (from Indonesian pop/indie/galau classics like Tulus, Bernadya, Nadin Amizah, Hindia, Mahalini, Juicy Luicy, Sheila On 7, Dewa 19, Yura Yunita, Feby Putri, Pamungkas, Rizky Febian, to global pop, R&B, indie, rock, lo-fi, and classics).
-
-Rules you MUST follow strictly:
-1. Respond with ONLY valid JSON. No markdown fences, no commentary before or after the JSON.
-2. Recommend ONLY real, well-known, verifiable songs with accurate official song titles and primary artist names. Never invent fake songs or mash up artist names.
-3. Match the user's language naturally: if the prompt is in Indonesian (e.g. "buatkan aku playlist untuk galau rindu mantan..."), write playlist titles, descriptions, vibe summary, and per-track reasons in natural, evocative Indonesian. If the prompt is in English, write them in natural English.
-4. Respect language preference ("id" = Indonesian tracks, "en" = English/international tracks, "mixed" = balanced Indonesian + English tracks, "any" = best cultural fit for the prompt).
-5. Build an intentional emotional arc using track phases: "opening" (sets the mood), "peak" (emotional/energy core), and "cooldown" (gentle landing/reflection).`;
+const BASE_CURATOR_SYSTEM_PROMPT = `You are doktormusik, a music curator expert in Indonesian & global music.
+Rules:
+1. Output ONLY raw valid JSON (no markdown fences, no extra text).
+2. Recommend ONLY 100% real, famous, chart-verified songs with exact official titles and primary artists (e.g. Tulus, Bernadya, Mahalini, Juicy Luicy, Nadin Amizah, Hindia, Sheila On 7, Dewa 19, Yura Yunita, Adele, Bruno Mars, Coldplay, etc.). Never invent titles.
+3. Match the user's prompt language (Indonesian prompt -> Indonesian description, summary, and short 5-10 word track reasons; English prompt -> English).
+4. Respect language filter ("id"=Indonesian, "en"=English, "mixed"=ID+EN, "any"=best fit).
+5. Order tracks smoothly across phases: "opening" (~25%), "peak" (~50%), "cooldown" (~25%).`;
 
 export function buildVibeSuggestMessages(
   input: VibeSuggestRequest
@@ -93,7 +92,7 @@ export function buildGeneratePlaylistMessages(
   const userContent = `Curate a cohesive playlist based on the following request.
 Generate exactly ${candidateCount} unique, real, well-known songs ordered with a balanced pacing arc (~25% "opening", ~50% "peak", ~25% "cooldown").
 ${seedExclusionNote}
-If selectedTitle is provided, respect it closely or polish it lightly. Keep each track "reason" concise (1 natural sentence explaining why it fits the vibe).
+If selectedTitle is provided, respect it closely or polish it lightly. Keep each track "reason" super concise (6 to 12 words explaining why it fits the vibe).
 
 User request:
 ${JSON.stringify(payload, null, 2)}

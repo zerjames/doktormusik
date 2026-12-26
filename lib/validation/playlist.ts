@@ -211,15 +211,52 @@ const lenientLanguageSchema = z.preprocess((val) => {
   return "any";
 }, languageOptionSchema);
 
+const clampedText = (max: number, fallback: string) =>
+  z.preprocess(
+    (val) => {
+      if (typeof val !== "string") return fallback;
+      const trimmed = val.trim();
+      if (!trimmed) return fallback;
+      return trimmed.length > max ? trimmed.slice(0, max).trim() : trimmed;
+    },
+    z.string().min(1).max(max)
+  );
+
+const clampedOptionalNullableText = (max: number) =>
+  z.preprocess(
+    (val) => {
+      if (typeof val !== "string") return null;
+      const trimmed = val.trim();
+      if (!trimmed) return null;
+      return trimmed.length > max ? trimmed.slice(0, max).trim() : trimmed;
+    },
+    z.string().max(max).nullable()
+  );
+
+const clampedStringArray = (itemMax: number, maxItems: number, fallback: string[]) =>
+  z.preprocess(
+    (val) => {
+      if (!Array.isArray(val)) return fallback;
+      const cleaned = val
+        .filter((item): item is string => typeof item === "string")
+        .map((item) => item.trim())
+        .filter((item) => item.length > 0)
+        .map((item) => (item.length > itemMax ? item.slice(0, itemMax).trim() : item))
+        .slice(0, maxItems);
+      return cleaned.length > 0 ? cleaned : fallback;
+    },
+    z.array(z.string().min(1).max(itemMax)).min(1).max(maxItems)
+  );
+
 const aiNormalizedVibeSchema = z.object({
-  mood: z.string().trim().min(1).max(100),
-  moods: z.array(z.string().trim().min(1).max(60)).min(1).max(8),
-  activity: z.string().trim().max(120).nullable().optional().default(null),
+  mood: clampedText(100, "Mixed"),
+  moods: clampedStringArray(60, 8, ["Mixed"]),
+  activity: clampedOptionalNullableText(120).optional().default(null),
   language: lenientLanguageSchema.default("any"),
-  era: z.string().trim().max(80).nullable().optional().default(null),
+  era: clampedOptionalNullableText(80).optional().default(null),
   energy: lenientEnergySchema.default("medium"),
-  vibeTags: z.array(z.string().trim().min(1).max(60)).min(1).max(10),
-  summary: z.string().trim().min(1).max(400),
+  vibeTags: clampedStringArray(60, 10, ["playlist"]),
+  summary: clampedText(400, "Playlist dikurasi sesuai nuansa pilihanmu."),
 });
 
 export const aiVibeSuggestOutputSchema = z.object({
@@ -227,47 +264,98 @@ export const aiVibeSuggestOutputSchema = z.object({
   suggestions: z
     .array(
       z.object({
-        title: z.string().trim().min(1).max(120),
-        description: z.string().trim().min(1).max(320),
-        vibeTags: z.array(z.string().trim().min(1).max(50)).min(1).max(8),
-        moods: z.array(z.string().trim().min(1).max(50)).min(1).max(6),
+        title: clampedText(120, "Playlist Pilihan"),
+        description: clampedText(320, "Racikan lagu sesuai suasana hatimu."),
+        vibeTags: clampedStringArray(50, 8, ["playlist"]),
+        moods: clampedStringArray(50, 6, ["Mixed"]),
         energy: lenientEnergySchema.default("medium"),
-        sampleArtists: z.array(z.string().trim().min(1).max(100)).max(6).default([]),
+        sampleArtists: z
+          .preprocess(
+            (val) => {
+              if (!Array.isArray(val)) return [];
+              return val
+                .filter((x): x is string => typeof x === "string")
+                .map((x) => x.trim().slice(0, 100))
+                .filter(Boolean)
+                .slice(0, 6);
+            },
+            z.array(z.string().min(1).max(100)).max(6)
+          )
+          .default([]),
       })
     )
-    .min(2)
-    .max(6),
+    .min(1)
+    .transform((items) => items.slice(0, 6)),
 });
 
 export const aiTrackCandidateSchema = z.object({
-  title: z.string().trim().min(1).max(200),
-  artist: z.string().trim().min(1).max(200),
+  title: z
+    .string()
+    .trim()
+    .min(1)
+    .transform((s) => s.slice(0, 200)),
+  artist: z
+    .string()
+    .trim()
+    .min(1)
+    .transform((s) => s.slice(0, 200)),
   phase: lenientPhaseSchema.default("peak"),
-  reason: z.string().trim().min(1).max(360).catch("Matches the requested vibe."),
+  reason: clampedText(360, "Cocok dengan nuansa playlist yang diminta."),
 });
 
 export const aiGeneratePlaylistOutputSchema = z.object({
-  title: z.string().trim().min(1).max(160),
-  description: z.string().trim().min(1).max(500),
-  vibeTags: z.array(z.string().trim().min(1).max(60)).min(1).max(10),
+  title: clampedText(160, "Playlist Pilihan"),
+  description: clampedText(500, "Playlist dikurasi khusus sesuai suasana hatimu."),
+  vibeTags: clampedStringArray(60, 10, ["playlist"]),
   vibe: aiNormalizedVibeSchema,
-  tracks: z.array(aiTrackCandidateSchema).min(3).max(40),
+  tracks: z
+    .array(aiTrackCandidateSchema)
+    .min(3)
+    .transform((items) => items.slice(0, 40)),
 });
 
 export const aiRefineTrackItemSchema = z.object({
-  keepTrackId: z.string().trim().min(1).max(120).nullable().optional(),
-  title: z.string().trim().min(1).max(200),
-  artist: z.string().trim().min(1).max(200),
+  keepTrackId: clampedOptionalNullableText(120).optional(),
+  title: z
+    .string()
+    .trim()
+    .min(1)
+    .transform((s) => s.slice(0, 200)),
+  artist: z
+    .string()
+    .trim()
+    .min(1)
+    .transform((s) => s.slice(0, 200)),
   phase: lenientPhaseSchema.default("peak"),
-  reason: z.string().trim().min(1).max(360).catch("Fits the refined playlist direction."),
+  reason: clampedText(360, "Sesuai dengan arahan racik ulang playlist."),
 });
 
 export const aiRefinePlaylistOutputSchema = z.object({
-  title: z.string().trim().min(1).max(160).optional(),
-  description: z.string().trim().min(1).max(500).optional(),
-  vibeTags: z.array(z.string().trim().min(1).max(60)).min(1).max(10).optional(),
+  title: clampedOptionalNullableText(160)
+    .optional()
+    .transform((v) => v ?? undefined),
+  description: clampedOptionalNullableText(500)
+    .optional()
+    .transform((v) => v ?? undefined),
+  vibeTags: z
+    .preprocess(
+      (val) => {
+        if (!Array.isArray(val)) return undefined;
+        const cleaned = val
+          .filter((item): item is string => typeof item === "string")
+          .map((item) => item.trim().slice(0, 60))
+          .filter(Boolean)
+          .slice(0, 10);
+        return cleaned.length > 0 ? cleaned : undefined;
+      },
+      z.array(z.string().min(1).max(60)).min(1).max(10).optional()
+    )
+    .optional(),
   vibe: aiNormalizedVibeSchema.optional(),
-  tracks: z.array(aiRefineTrackItemSchema).min(1).max(35),
+  tracks: z
+    .array(aiRefineTrackItemSchema)
+    .min(1)
+    .transform((items) => items.slice(0, 35)),
 });
 
 export type AiVibeSuggestOutput = z.infer<typeof aiVibeSuggestOutputSchema>;

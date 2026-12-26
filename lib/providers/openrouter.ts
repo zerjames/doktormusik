@@ -9,10 +9,12 @@ import {
 export const OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions";
 
 export const DEFAULT_FREE_MODELS = [
+  "google/gemma-4-26b-a4b-it:free",
+  "google/gemma-4-31b-it:free",
+  "nvidia/nemotron-3.5-super-vl:free",
   "openrouter/free",
-  "google/gemini-2.0-flash-exp:free",
-  "meta-llama/llama-3.3-70b-instruct:free",
-  "qwen/qwen-2.5-72b-instruct:free",
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+  "nvidia/nemotron-3.5-lightning:free",
 ] as const;
 
 export interface OpenRouterMessage {
@@ -26,6 +28,9 @@ export interface OpenRouterStructuredOptions<T> {
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  totalTimeoutMs?: number;
+  /** Optional delay (ms) before launching a hedged backup model in parallel if the primary is still pending */
+  hedgeAfterMs?: number;
   models?: string[];
   fetchFn?: typeof fetch;
 }
@@ -38,10 +43,10 @@ export interface OpenRouterStructuredResult<T> {
 
 export function buildFreeModelChain(preferredModel?: string): string[] {
   const configured = preferredModel?.trim() || process.env.OPENROUTER_MODEL?.trim();
-  const candidates = [
-    configured || "openrouter/free",
-    ...DEFAULT_FREE_MODELS,
-  ];
+  const candidates =
+    configured && configured !== "openrouter/free"
+      ? [configured, ...DEFAULT_FREE_MODELS]
+      : [...DEFAULT_FREE_MODELS];
   const seen = new Set<string>();
   const chain: string[] = [];
 
@@ -55,7 +60,28 @@ export function buildFreeModelChain(preferredModel?: string): string[] {
   return chain;
 }
 
-function findBalancedJsonSnippet(input: string): string | null {
+function sanitizeJsonCandidate(input: string): string {
+  // Remove trailing commas before closing object/array braces
+  return input.replace(/,\s*([}\]])/g, "$1");
+}
+
+function tryParseJson(candidate: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(candidate) };
+  } catch {
+    const sanitized = sanitizeJsonCandidate(candidate);
+    if (sanitized !== candidate) {
+      try {
+        return { ok: true, value: JSON.parse(sanitized) };
+      } catch {
+        return { ok: false };
+      }
+    }
+    return { ok: false };
+  }
+}
+
+function findBalancedJsonSnippet(input: string): unknown | null {
   const startCandidates: number[] = [];
   for (let i = 0; i < input.length; i++) {
     const ch = input[i];
@@ -95,12 +121,11 @@ function findBalancedJsonSnippet(input: string): string | null {
         depth--;
         if (depth === 0) {
           const slice = input.slice(start, i + 1);
-          try {
-            JSON.parse(slice);
-            return slice;
-          } catch {
-            break;
+          const parsed = tryParseJson(slice);
+          if (parsed.ok) {
+            return parsed.value;
           }
+          break;
         }
       }
     }
@@ -115,11 +140,10 @@ export function extractJsonFromText(raw: string): unknown {
     throw new Error("Empty model response.");
   }
 
-  // 1. Direct JSON parse
-  try {
-    return JSON.parse(trimmed);
-  } catch {
-    // continue to fenced/prose extraction
+  // 1. Direct JSON parse (with trailing-comma recovery)
+  const direct = tryParseJson(trimmed);
+  if (direct.ok) {
+    return direct.value;
   }
 
   // 2. Markdown code fences (```json ... ``` or ``` ... ```)
@@ -128,20 +152,20 @@ export function extractJsonFromText(raw: string): unknown {
   while ((match = fenceRegex.exec(trimmed)) !== null) {
     const candidate = match[1]?.trim();
     if (!candidate) continue;
-    try {
-      return JSON.parse(candidate);
-    } catch {
-      const balanced = findBalancedJsonSnippet(candidate);
-      if (balanced) {
-        return JSON.parse(balanced);
-      }
+    const parsedFence = tryParseJson(candidate);
+    if (parsedFence.ok) {
+      return parsedFence.value;
+    }
+    const balanced = findBalancedJsonSnippet(candidate);
+    if (balanced !== null) {
+      return balanced;
     }
   }
 
   // 3. Prose surrounding JSON object or array
   const balanced = findBalancedJsonSnippet(trimmed);
-  if (balanced) {
-    return JSON.parse(balanced);
+  if (balanced !== null) {
+    return balanced;
   }
 
   throw new Error("Could not extract valid JSON from model response.");
@@ -150,6 +174,7 @@ export function extractJsonFromText(raw: string): unknown {
 interface OpenRouterCompletionResponse {
   model?: string;
   choices?: Array<{
+    finish_reason?: string | null;
     message?: {
       content?:
         | string
@@ -193,7 +218,9 @@ export async function callOpenRouterStructured<T>(
 ): Promise<OpenRouterStructuredResult<T>> {
   const apiKey = process.env.OPENROUTER_API_KEY?.trim();
   if (!apiKey) {
-    throw internalError("AI service is not configured on the server.");
+    throw internalError(
+      "Layanan AI belum dikonfigurasi di server (OPENROUTER_API_KEY belum diatur)."
+    );
   }
 
   const siteUrl = process.env.OPENROUTER_SITE_URL?.trim() || "http://localhost:3000";
@@ -202,7 +229,10 @@ export async function callOpenRouterStructured<T>(
     options.models && options.models.length > 0
       ? options.models
       : buildFreeModelChain();
-  const timeoutMs = options.timeoutMs ?? 20_000;
+  const perAttemptTimeoutMs = options.timeoutMs ?? 28_000;
+  const totalBudgetMs =
+    options.totalTimeoutMs ?? Math.max(48_000, perAttemptTimeoutMs);
+  const deadline = Date.now() + totalBudgetMs;
   const fetchImpl = options.fetchFn ?? fetch;
 
   let attempts = 0;
@@ -210,10 +240,19 @@ export async function callOpenRouterStructured<T>(
   let timeoutCount = 0;
   const failureSummaries: string[] = [];
 
-  for (const model of modelChain) {
-    attempts++;
+  type AttemptOutcome =
+    | { ok: true; result: OpenRouterStructuredResult<T> }
+    | { ok: false; fatal?: Error; rateLimited?: boolean; timedOut?: boolean; summary: string };
+
+  const runAttempt = async (
+    model: string,
+    attemptTimeout: number,
+    externalSignal?: AbortSignal
+  ): Promise<AttemptOutcome> => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const onExternalAbort = () => controller.abort();
+    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+    const timer = setTimeout(() => controller.abort(), attemptTimeout);
 
     try {
       const response = await fetchImpl(OPENROUTER_ENDPOINT, {
@@ -229,90 +268,217 @@ export async function callOpenRouterStructured<T>(
           messages: options.messages,
           temperature: options.temperature ?? 0.7,
           max_tokens: options.maxTokens ?? 2200,
+          // Prevent reasoning-enabled free models from burning max_tokens on hidden thoughts
+          reasoning: { effort: "none" },
         }),
         signal: controller.signal,
       });
 
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          throw aiUpstreamError(
-            "AI provider authentication failed. Check server credentials."
-          );
+          return {
+            ok: false,
+            fatal: aiUpstreamError(
+              "Autentikasi ke layanan AI (OpenRouter) gagal. Periksa API key di pengaturan server."
+            ),
+            summary: `${model}: HTTP ${response.status}`,
+          };
         }
-
-        if (response.status === 429) {
-          rateLimitedCount++;
-        }
-
-        failureSummaries.push(`${model}: HTTP ${response.status}`);
 
         if (isRetriableStatus(response.status)) {
-          continue;
+          return {
+            ok: false,
+            rateLimited: response.status === 429,
+            summary: `${model}: HTTP ${response.status}`,
+          };
         }
 
-        throw aiUpstreamError(
-          "AI provider rejected the request unexpectedly."
-        );
+        return {
+          ok: false,
+          fatal: aiUpstreamError(
+            "Layanan AI menolak permintaan secara tidak terduga."
+          ),
+          summary: `${model}: HTTP ${response.status}`,
+        };
       }
 
       const payload = (await response.json()) as OpenRouterCompletionResponse;
       if (payload.error) {
-        failureSummaries.push(`${model}: upstream error payload`);
-        continue;
+        return { ok: false, summary: `${model}: upstream error payload` };
       }
 
       const rawText = readMessageContent(payload);
       if (!rawText) {
-        failureSummaries.push(`${model}: empty response`);
-        continue;
+        const finishReason = payload.choices?.[0]?.finish_reason ?? "empty";
+        return { ok: false, summary: `${model}: empty response (${finishReason})` };
       }
 
       const extracted = extractJsonFromText(rawText);
       const validated = options.schema.safeParse(extracted);
       if (!validated.success) {
-        failureSummaries.push(`${model}: schema validation failed`);
-        continue;
+        const firstIssue = validated.error.issues[0];
+        return {
+          ok: false,
+          summary: `${model}: schema validation failed (${firstIssue?.path.join(".") || "root"}: ${firstIssue?.message ?? "invalid"})`,
+        };
       }
 
       return {
-        data: validated.data,
-        model: payload.model?.trim() || model,
-        attempts,
+        ok: true,
+        result: {
+          data: validated.data,
+          model: payload.model?.trim() || model,
+          attempts,
+        },
       };
     } catch (err) {
       if (err instanceof Error && err.name === "AppError") {
-        throw err;
+        return { ok: false, fatal: err, summary: `${model}: ${err.message}` };
       }
-
       if (err instanceof Error && err.name === "AbortError") {
-        timeoutCount++;
-        failureSummaries.push(`${model}: timeout`);
+        return {
+          ok: false,
+          timedOut: true,
+          summary: `${model}: timeout (${attemptTimeout}ms)`,
+        };
+      }
+      return {
+        ok: false,
+        summary: `${model}: ${err instanceof Error ? err.message : "unknown error"}`,
+      };
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
+  };
+
+  const hedgeAfterMs = options.hedgeAfterMs;
+  let index = 0;
+
+  while (index < modelChain.length) {
+    const remainingMs = deadline - Date.now();
+    if (attempts > 0 && remainingMs < 2_000) {
+      failureSummaries.push(`${modelChain[index]}: skipped (time budget exhausted)`);
+      break;
+    }
+
+    const primaryModel = modelChain[index];
+    index++;
+    attempts++;
+
+    const attemptTimeout = Math.max(10, Math.min(perAttemptTimeoutMs, remainingMs));
+
+    // When hedging is enabled and another model is available, launch a backup if primary takes > hedgeAfterMs
+    if (
+      hedgeAfterMs &&
+      hedgeAfterMs > 0 &&
+      index < modelChain.length &&
+      attemptTimeout > hedgeAfterMs + 2_000
+    ) {
+      const winnerAbort = new AbortController();
+      const primaryPromise = runAttempt(primaryModel, attemptTimeout, winnerAbort.signal);
+
+      let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
+      const raceFirst = await Promise.race([
+        primaryPromise.then((outcome) => ({ kind: "primary" as const, outcome })),
+        new Promise<{ kind: "hedge" }>((resolve) => {
+          hedgeTimer = setTimeout(() => resolve({ kind: "hedge" }), hedgeAfterMs);
+        }),
+      ]);
+      if (hedgeTimer) clearTimeout(hedgeTimer);
+
+      if (raceFirst.kind === "primary") {
+        const outcome = raceFirst.outcome;
+        if (outcome.ok) {
+          return { ...outcome.result, attempts };
+        }
+        if (outcome.fatal) throw outcome.fatal;
+        if (outcome.rateLimited) rateLimitedCount++;
+        if (outcome.timedOut) timeoutCount++;
+        failureSummaries.push(outcome.summary);
         continue;
       }
 
-      failureSummaries.push(
-        `${model}: ${err instanceof Error ? err.message : "unknown error"}`
+      // Primary is still pending after hedgeAfterMs -> fire next model in parallel!
+      const backupModel = modelChain[index];
+      index++;
+      attempts++;
+      const backupTimeout = Math.max(
+        10,
+        Math.min(perAttemptTimeoutMs, deadline - Date.now())
       );
+      const backupPromise = runAttempt(backupModel, backupTimeout, winnerAbort.signal);
+
+      const outcomes = await new Promise<
+        | { won: true; result: OpenRouterStructuredResult<T> }
+        | { won: false; list: AttemptOutcome[] }
+      >((resolve) => {
+        const failed: AttemptOutcome[] = [];
+        let settled = false;
+
+        const onDone = (outcome: AttemptOutcome) => {
+          if (settled) return;
+          if (outcome.ok) {
+            settled = true;
+            winnerAbort.abort();
+            resolve({ won: true, result: outcome.result });
+            return;
+          }
+          failed.push(outcome);
+          if (failed.length === 2) {
+            settled = true;
+            resolve({ won: false, list: failed });
+          }
+        };
+
+        void primaryPromise.then(onDone);
+        void backupPromise.then(onDone);
+      });
+
+      if (outcomes.won) {
+        return { ...outcomes.result, attempts };
+      }
+
+      for (const fail of outcomes.list) {
+        if (!fail.ok) {
+          if (fail.fatal) throw fail.fatal;
+          if (fail.rateLimited) rateLimitedCount++;
+          if (fail.timedOut) timeoutCount++;
+          failureSummaries.push(fail.summary);
+        }
+      }
       continue;
-    } finally {
-      clearTimeout(timer);
     }
+
+    const outcome = await runAttempt(primaryModel, attemptTimeout);
+    if (outcome.ok) {
+      return { ...outcome.result, attempts };
+    }
+    if (outcome.fatal) throw outcome.fatal;
+    if (outcome.rateLimited) rateLimitedCount++;
+    if (outcome.timedOut) timeoutCount++;
+    failureSummaries.push(outcome.summary);
   }
+
+  console.warn("[doktormusik] OpenRouter fallback chain exhausted:", {
+    attempts,
+    failures: failureSummaries,
+  });
 
   if (rateLimitedCount > 0 && rateLimitedCount === attempts) {
     throw rateLimitError(
-      "Free AI models are currently rate-limited. Please try again shortly."
+      "Model AI gratis sedang padat sementara. Tunggu beberapa detik lalu coba racik lagi."
     );
   }
 
   if (timeoutCount > 0 && timeoutCount === attempts) {
     throw aiTimeoutError(
-      "AI playlist curation timed out across all fallback models."
+      "Kurator AI terlalu lama merespons. Coba racik ulang atau kurangi jumlah lagu."
     );
   }
 
   throw aiUpstreamError(
-    "Unable to generate a valid response from AI models right now.",
-    { attemptedModels: modelChain.length, failures: failureSummaries }
+    "Layanan kurator AI gratis sedang terkendala. Klik Coba Lagi untuk mencoba model cadangan.",
+    { attemptedModels: attempts, failures: failureSummaries }
   );
 }

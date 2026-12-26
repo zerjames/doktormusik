@@ -257,6 +257,7 @@ export async function suggestVibes(
     schema: aiVibeSuggestOutputSchema,
     temperature: 0.75,
     maxTokens: 1600,
+    hedgeAfterMs: 9_000,
   });
 
   const normalizedVibe = {
@@ -284,10 +285,8 @@ export async function generatePlaylist(
   input: GeneratePlaylistRequest
 ): Promise<GeneratePlaylistResponse> {
   const trackCount = Math.min(25, Math.max(3, input.trackCount ?? 12));
-  const candidateCount = Math.min(
-    35,
-    trackCount + Math.max(4, Math.ceil(trackCount * 0.35))
-  );
+  const extraBuffer = Math.min(3, Math.max(2, Math.ceil(trackCount * 0.15)));
+  const candidateCount = Math.min(30, trackCount + extraBuffer);
 
   const seedKeys = new Set<string>(
     (input.seedTracks ?? []).map((seed) =>
@@ -300,13 +299,14 @@ export async function generatePlaylist(
     messages,
     schema: aiGeneratePlaylistOutputSchema,
     temperature: 0.75,
-    maxTokens: 2800,
+    maxTokens: 2400,
+    hedgeAfterMs: 10_000,
   });
 
   const dedupedCandidates = deduplicateTrackCandidates(data.tracks, seedKeys);
   const enrichmentPool = dedupedCandidates.slice(
     0,
-    Math.min(dedupedCandidates.length, trackCount + 4)
+    Math.min(dedupedCandidates.length, trackCount + 2)
   );
 
   const enriched = await Promise.all(
@@ -401,7 +401,8 @@ export async function refinePlaylist(
     messages,
     schema: aiRefinePlaylistOutputSchema,
     temperature: 0.7,
-    maxTokens: 2800,
+    maxTokens: 2400,
+    hedgeAfterMs: 10_000,
   });
 
   const usedKeys = new Set<string>();
