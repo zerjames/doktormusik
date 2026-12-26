@@ -12,7 +12,7 @@ export async function POST(request: NextRequest) {
   try {
     enforceRateLimit(request, {
       namespace: "vibes:suggest",
-      limit: 20,
+      limit: 25,
       windowMs: 60_000,
     });
 

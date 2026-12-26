@@ -106,7 +106,7 @@ export function enforceRateLimit(
   const result = checkRateLimit(ip, options);
   if (!result.allowed) {
     throw rateLimitError(
-      `Rate limit exceeded. Try again in ${result.retryAfterSeconds}s.`,
+      `Terlalu banyak permintaan dari perangkatmu dalam 1 menit. Tunggu sekitar ${result.retryAfterSeconds} detik lalu coba lagi.`,
       result.retryAfterSeconds
     );
   }

@@ -257,7 +257,6 @@ export async function suggestVibes(
     schema: aiVibeSuggestOutputSchema,
     temperature: 0.75,
     maxTokens: 1600,
-    hedgeAfterMs: 9_000,
   });
 
   const normalizedVibe = {
@@ -300,7 +299,6 @@ export async function generatePlaylist(
     schema: aiGeneratePlaylistOutputSchema,
     temperature: 0.75,
     maxTokens: 2400,
-    hedgeAfterMs: 10_000,
   });
 
   const dedupedCandidates = deduplicateTrackCandidates(data.tracks, seedKeys);
@@ -402,7 +400,6 @@ export async function refinePlaylist(
     schema: aiRefinePlaylistOutputSchema,
     temperature: 0.7,
     maxTokens: 2400,
-    hedgeAfterMs: 10_000,
   });
 
   const usedKeys = new Set<string>();

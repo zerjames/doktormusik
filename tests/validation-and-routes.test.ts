@@ -147,7 +147,7 @@ describe("Request validation & standardized error responses", () => {
 
   it("enforces per-IP rate limiting with 429 RATE_LIMITED and Retry-After", async () => {
     const ip = "203.0.113.55";
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 20; i++) {
       const req = new NextRequest("http://localhost:3000/api/playlists/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-forwarded-for": ip },
@@ -167,5 +167,6 @@ describe("Request validation & standardized error responses", () => {
     expect(blockedRes.headers.get("Retry-After")).toBeTruthy();
     const body = await blockedRes.json();
     expect(body.error.code).toBe("RATE_LIMITED");
+    expect(body.error.message).toContain("perangkatmu");
   });
 });

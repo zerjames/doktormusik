@@ -8,13 +8,18 @@ import {
 
 export const OPENROUTER_ENDPOINT = "https://openrouter.ai/api/v1/chat/completions";
 
+/**
+ * Active OpenRouter `:free` models diversified across independent providers.
+ * Ordered with the most reliable non-congested model first so each request
+ * consumes only 1 call against OpenRouter's free-tier daily/RPM quota.
+ */
 export const DEFAULT_FREE_MODELS = [
-  "google/gemma-4-26b-a4b-it:free",
-  "google/gemma-4-31b-it:free",
   "nvidia/nemotron-3.5-super-vl:free",
   "openrouter/free",
+  "google/gemma-4-26b-a4b-it:free",
+  "particle-ai/particle-1:free",
+  "google/gemma-4-31b-it:free",
   "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
-  "nvidia/nemotron-3.5-lightning:free",
 ] as const;
 
 export interface OpenRouterMessage {
@@ -29,8 +34,8 @@ export interface OpenRouterStructuredOptions<T> {
   maxTokens?: number;
   timeoutMs?: number;
   totalTimeoutMs?: number;
-  /** Optional delay (ms) before launching a hedged backup model in parallel if the primary is still pending */
-  hedgeAfterMs?: number;
+  /** Small delay (ms) between retries after temporary upstream 429 to avoid RPM bursts */
+  retryJitterMs?: number;
   models?: string[];
   fetchFn?: typeof fetch;
 }
@@ -185,6 +190,9 @@ interface OpenRouterCompletionResponse {
   error?: {
     message?: string;
     code?: number | string;
+    metadata?: {
+      raw?: string;
+    };
   };
 }
 
@@ -213,6 +221,53 @@ function isRetriableStatus(status: number): boolean {
   );
 }
 
+function isDailyQuotaLimitText(text: string): boolean {
+  const lower = text.toLowerCase();
+  return (
+    lower.includes("free-models-per-day") ||
+    lower.includes("per day") ||
+    lower.includes("daily limit") ||
+    lower.includes("free_daily_limit")
+  );
+}
+
+function parseResetRetryAfterSeconds(response: Response): number | undefined {
+  const retryAfter = response.headers.get("retry-after");
+  if (retryAfter) {
+    const secs = Number.parseInt(retryAfter, 10);
+    if (Number.isFinite(secs) && secs > 0) return secs;
+  }
+
+  const resetHeader = response.headers.get("x-ratelimit-reset");
+  if (resetHeader) {
+    const resetMs = Number.parseInt(resetHeader, 10);
+    if (Number.isFinite(resetMs) && resetMs > Date.now()) {
+      return Math.max(1, Math.ceil((resetMs - Date.now()) / 1000));
+    }
+  }
+
+  return undefined;
+}
+
+async function readErrorBodyText(response: Response): Promise<string> {
+  try {
+    const text = await response.text();
+    if (!text) return "";
+    try {
+      const parsed = JSON.parse(text) as OpenRouterCompletionResponse;
+      const parts = [
+        parsed.error?.message,
+        parsed.error?.metadata?.raw,
+      ].filter((p): p is string => typeof p === "string" && p.length > 0);
+      return parts.length > 0 ? parts.join(" | ") : text;
+    } catch {
+      return text;
+    }
+  } catch {
+    return "";
+  }
+}
+
 export async function callOpenRouterStructured<T>(
   options: OpenRouterStructuredOptions<T>
 ): Promise<OpenRouterStructuredResult<T>> {
@@ -229,9 +284,10 @@ export async function callOpenRouterStructured<T>(
     options.models && options.models.length > 0
       ? options.models
       : buildFreeModelChain();
-  const perAttemptTimeoutMs = options.timeoutMs ?? 28_000;
+  const perAttemptTimeoutMs = options.timeoutMs ?? 25_000;
   const totalBudgetMs =
     options.totalTimeoutMs ?? Math.max(48_000, perAttemptTimeoutMs);
+  const retryJitterMs = options.retryJitterMs ?? 350;
   const deadline = Date.now() + totalBudgetMs;
   const fetchImpl = options.fetchFn ?? fetch;
 
@@ -240,18 +296,17 @@ export async function callOpenRouterStructured<T>(
   let timeoutCount = 0;
   const failureSummaries: string[] = [];
 
-  type AttemptOutcome =
-    | { ok: true; result: OpenRouterStructuredResult<T> }
-    | { ok: false; fatal?: Error; rateLimited?: boolean; timedOut?: boolean; summary: string };
+  for (let i = 0; i < modelChain.length; i++) {
+    const model = modelChain[i];
+    const remainingMs = deadline - Date.now();
+    if (attempts > 0 && remainingMs < 2_000) {
+      failureSummaries.push(`${model}: skipped (time budget exhausted)`);
+      break;
+    }
 
-  const runAttempt = async (
-    model: string,
-    attemptTimeout: number,
-    externalSignal?: AbortSignal
-  ): Promise<AttemptOutcome> => {
+    attempts++;
+    const attemptTimeout = Math.max(10, Math.min(perAttemptTimeoutMs, remainingMs));
     const controller = new AbortController();
-    const onExternalAbort = () => controller.abort();
-    externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
     const timer = setTimeout(() => controller.abort(), attemptTimeout);
 
     try {
@@ -276,188 +331,93 @@ export async function callOpenRouterStructured<T>(
 
       if (!response.ok) {
         if (response.status === 401 || response.status === 403) {
-          return {
-            ok: false,
-            fatal: aiUpstreamError(
-              "Autentikasi ke layanan AI (OpenRouter) gagal. Periksa API key di pengaturan server."
-            ),
-            summary: `${model}: HTTP ${response.status}`,
-          };
+          throw aiUpstreamError(
+            "Autentikasi ke layanan AI (OpenRouter) gagal. Periksa API key di pengaturan server."
+          );
         }
+
+        const errDetail = await readErrorBodyText(response);
+
+        if (response.status === 429) {
+          rateLimitedCount++;
+
+          // Account-level daily free quota applies to ALL :free models — fail fast without burning further requests
+          if (isDailyQuotaLimitText(errDetail)) {
+            const retryAfterSeconds = parseResetRetryAfterSeconds(response);
+            console.warn("[doktormusik] OpenRouter daily free quota reached:", {
+              model,
+              retryAfterSeconds,
+            });
+            throw rateLimitError(
+              "Kuota harian model AI gratis OpenRouter (50 permintaan/hari) sudah habis. Kuota akan reset otomatis pada 00:00 UTC (07:00 WIB), atau tambahkan kredit/ganti API key OpenRouter di pengaturan server.",
+              retryAfterSeconds
+            );
+          }
+
+          failureSummaries.push(`${model}: HTTP 429`);
+          if (i < modelChain.length - 1 && retryJitterMs > 0) {
+            await new Promise((r) => setTimeout(r, retryJitterMs));
+          }
+          continue;
+        }
+
+        failureSummaries.push(`${model}: HTTP ${response.status}`);
 
         if (isRetriableStatus(response.status)) {
-          return {
-            ok: false,
-            rateLimited: response.status === 429,
-            summary: `${model}: HTTP ${response.status}`,
-          };
+          continue;
         }
 
-        return {
-          ok: false,
-          fatal: aiUpstreamError(
-            "Layanan AI menolak permintaan secara tidak terduga."
-          ),
-          summary: `${model}: HTTP ${response.status}`,
-        };
+        throw aiUpstreamError(
+          "Layanan AI menolak permintaan secara tidak terduga."
+        );
       }
 
       const payload = (await response.json()) as OpenRouterCompletionResponse;
       if (payload.error) {
-        return { ok: false, summary: `${model}: upstream error payload` };
+        failureSummaries.push(`${model}: upstream error payload`);
+        continue;
       }
 
       const rawText = readMessageContent(payload);
       if (!rawText) {
         const finishReason = payload.choices?.[0]?.finish_reason ?? "empty";
-        return { ok: false, summary: `${model}: empty response (${finishReason})` };
+        failureSummaries.push(`${model}: empty response (${finishReason})`);
+        continue;
       }
 
       const extracted = extractJsonFromText(rawText);
       const validated = options.schema.safeParse(extracted);
       if (!validated.success) {
         const firstIssue = validated.error.issues[0];
-        return {
-          ok: false,
-          summary: `${model}: schema validation failed (${firstIssue?.path.join(".") || "root"}: ${firstIssue?.message ?? "invalid"})`,
-        };
-      }
-
-      return {
-        ok: true,
-        result: {
-          data: validated.data,
-          model: payload.model?.trim() || model,
-          attempts,
-        },
-      };
-    } catch (err) {
-      if (err instanceof Error && err.name === "AppError") {
-        return { ok: false, fatal: err, summary: `${model}: ${err.message}` };
-      }
-      if (err instanceof Error && err.name === "AbortError") {
-        return {
-          ok: false,
-          timedOut: true,
-          summary: `${model}: timeout (${attemptTimeout}ms)`,
-        };
-      }
-      return {
-        ok: false,
-        summary: `${model}: ${err instanceof Error ? err.message : "unknown error"}`,
-      };
-    } finally {
-      clearTimeout(timer);
-      externalSignal?.removeEventListener("abort", onExternalAbort);
-    }
-  };
-
-  const hedgeAfterMs = options.hedgeAfterMs;
-  let index = 0;
-
-  while (index < modelChain.length) {
-    const remainingMs = deadline - Date.now();
-    if (attempts > 0 && remainingMs < 2_000) {
-      failureSummaries.push(`${modelChain[index]}: skipped (time budget exhausted)`);
-      break;
-    }
-
-    const primaryModel = modelChain[index];
-    index++;
-    attempts++;
-
-    const attemptTimeout = Math.max(10, Math.min(perAttemptTimeoutMs, remainingMs));
-
-    // When hedging is enabled and another model is available, launch a backup if primary takes > hedgeAfterMs
-    if (
-      hedgeAfterMs &&
-      hedgeAfterMs > 0 &&
-      index < modelChain.length &&
-      attemptTimeout > hedgeAfterMs + 2_000
-    ) {
-      const winnerAbort = new AbortController();
-      const primaryPromise = runAttempt(primaryModel, attemptTimeout, winnerAbort.signal);
-
-      let hedgeTimer: ReturnType<typeof setTimeout> | undefined;
-      const raceFirst = await Promise.race([
-        primaryPromise.then((outcome) => ({ kind: "primary" as const, outcome })),
-        new Promise<{ kind: "hedge" }>((resolve) => {
-          hedgeTimer = setTimeout(() => resolve({ kind: "hedge" }), hedgeAfterMs);
-        }),
-      ]);
-      if (hedgeTimer) clearTimeout(hedgeTimer);
-
-      if (raceFirst.kind === "primary") {
-        const outcome = raceFirst.outcome;
-        if (outcome.ok) {
-          return { ...outcome.result, attempts };
-        }
-        if (outcome.fatal) throw outcome.fatal;
-        if (outcome.rateLimited) rateLimitedCount++;
-        if (outcome.timedOut) timeoutCount++;
-        failureSummaries.push(outcome.summary);
+        failureSummaries.push(
+          `${model}: schema validation failed (${firstIssue?.path.join(".") || "root"}: ${firstIssue?.message ?? "invalid"})`
+        );
         continue;
       }
 
-      // Primary is still pending after hedgeAfterMs -> fire next model in parallel!
-      const backupModel = modelChain[index];
-      index++;
-      attempts++;
-      const backupTimeout = Math.max(
-        10,
-        Math.min(perAttemptTimeoutMs, deadline - Date.now())
+      return {
+        data: validated.data,
+        model: payload.model?.trim() || model,
+        attempts,
+      };
+    } catch (err) {
+      if (err instanceof Error && err.name === "AppError") {
+        throw err;
+      }
+
+      if (err instanceof Error && err.name === "AbortError") {
+        timeoutCount++;
+        failureSummaries.push(`${model}: timeout (${attemptTimeout}ms)`);
+        continue;
+      }
+
+      failureSummaries.push(
+        `${model}: ${err instanceof Error ? err.message : "unknown error"}`
       );
-      const backupPromise = runAttempt(backupModel, backupTimeout, winnerAbort.signal);
-
-      const outcomes = await new Promise<
-        | { won: true; result: OpenRouterStructuredResult<T> }
-        | { won: false; list: AttemptOutcome[] }
-      >((resolve) => {
-        const failed: AttemptOutcome[] = [];
-        let settled = false;
-
-        const onDone = (outcome: AttemptOutcome) => {
-          if (settled) return;
-          if (outcome.ok) {
-            settled = true;
-            winnerAbort.abort();
-            resolve({ won: true, result: outcome.result });
-            return;
-          }
-          failed.push(outcome);
-          if (failed.length === 2) {
-            settled = true;
-            resolve({ won: false, list: failed });
-          }
-        };
-
-        void primaryPromise.then(onDone);
-        void backupPromise.then(onDone);
-      });
-
-      if (outcomes.won) {
-        return { ...outcomes.result, attempts };
-      }
-
-      for (const fail of outcomes.list) {
-        if (!fail.ok) {
-          if (fail.fatal) throw fail.fatal;
-          if (fail.rateLimited) rateLimitedCount++;
-          if (fail.timedOut) timeoutCount++;
-          failureSummaries.push(fail.summary);
-        }
-      }
       continue;
+    } finally {
+      clearTimeout(timer);
     }
-
-    const outcome = await runAttempt(primaryModel, attemptTimeout);
-    if (outcome.ok) {
-      return { ...outcome.result, attempts };
-    }
-    if (outcome.fatal) throw outcome.fatal;
-    if (outcome.rateLimited) rateLimitedCount++;
-    if (outcome.timedOut) timeoutCount++;
-    failureSummaries.push(outcome.summary);
   }
 
   console.warn("[doktormusik] OpenRouter fallback chain exhausted:", {
@@ -467,7 +427,7 @@ export async function callOpenRouterStructured<T>(
 
   if (rateLimitedCount > 0 && rateLimitedCount === attempts) {
     throw rateLimitError(
-      "Model AI gratis sedang padat sementara. Tunggu beberapa detik lalu coba racik lagi."
+      "Model AI gratis sedang padat sementara di sisi penyedia. Tunggu beberapa detik lalu coba racik lagi."
     );
   }
 

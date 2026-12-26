@@ -108,6 +108,7 @@ describe("OpenRouter JSON extraction & free-model fallback chain", () => {
         "google/gemma-4-26b-a4b-it:free",
         "nvidia/nemotron-3.5-lightning:free",
       ],
+      retryJitterMs: 0,
       fetchFn: fetchMock as unknown as typeof fetch,
     });
 
@@ -131,23 +132,89 @@ describe("OpenRouter JSON extraction & free-model fallback chain", () => {
     ]);
   });
 
-  it("returns RATE_LIMITED (429) when every model in the chain is rate-limited", async () => {
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValue(new Response("Too Many Requests", { status: 429 }));
+  it("returns temporary congestion RATE_LIMITED (429) when every model hits upstream congestion", async () => {
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            error: {
+              message: "Provider returned error",
+              metadata: {
+                raw: "model is temporarily rate-limited upstream. Please retry shortly",
+              },
+            },
+          }),
+          { status: 429, headers: { "Content-Type": "application/json" } }
+        )
+      )
+    );
 
     await expect(
       callOpenRouterStructured({
         messages: [{ role: "user", content: "hi" }],
         schema: sampleSchema,
-        models: ["openrouter/free", "qwen/qwen-2.5-72b-instruct:free"],
+        models: [
+          "nvidia/nemotron-3.5-super-vl:free",
+          "google/gemma-4-26b-a4b-it:free",
+        ],
+        retryJitterMs: 0,
         fetchFn: fetchMock as unknown as typeof fetch,
       })
     ).rejects.toMatchObject({
       name: "AppError",
       code: "RATE_LIMITED",
       status: 429,
+      message: expect.stringContaining("padat sementara"),
     });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails fast on account-level free-models-per-day 429 without burning remaining fallback models", async () => {
+    const resetFutureMs = Date.now() + 3600_000;
+    const fetchMock = vi.fn().mockImplementation(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            error: {
+              message:
+                "Rate limit exceeded: free-models-per-day. Add 10 credits to unlock 1000 free model requests per day",
+              code: 429,
+            },
+          }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "x-ratelimit-reset": String(resetFutureMs),
+            },
+          }
+        )
+      )
+    );
+
+    try {
+      await callOpenRouterStructured({
+        messages: [{ role: "user", content: "hi" }],
+        schema: sampleSchema,
+        models: [
+          "nvidia/nemotron-3.5-super-vl:free",
+          "openrouter/free",
+          "google/gemma-4-26b-a4b-it:free",
+        ],
+        retryJitterMs: 0,
+        fetchFn: fetchMock as unknown as typeof fetch,
+      });
+      expect.fail("Expected daily quota error");
+    } catch (err) {
+      expect(err).toBeInstanceOf(AppError);
+      const appErr = err as AppError;
+      expect(appErr.code).toBe("RATE_LIMITED");
+      expect(appErr.status).toBe(429);
+      expect(appErr.message).toContain("Kuota harian model AI gratis OpenRouter");
+      expect(appErr.headers?.["Retry-After"]).toBeTruthy();
+      // Must fail fast on attempt 1 so remaining models are not called
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    }
   });
 
   it("returns 504 AI_UPSTREAM_ERROR when every attempt times out", async () => {
@@ -175,49 +242,6 @@ describe("OpenRouter JSON extraction & free-model fallback chain", () => {
       code: "AI_UPSTREAM_ERROR",
       status: 504,
     });
-  });
-
-  it("launches a hedged backup model when primary exceeds hedgeAfterMs and returns the fastest valid result", async () => {
-    const fetchMock = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { model: string };
-      if (body.model === "slow-model") {
-        return new Promise<Response>((_resolve, reject) => {
-          init?.signal?.addEventListener("abort", () => {
-            const err = new Error("Aborted");
-            err.name = "AbortError";
-            reject(err);
-          });
-        });
-      }
-      return Promise.resolve(
-        new Response(
-          JSON.stringify({
-            model: body.model,
-            choices: [
-              {
-                message: {
-                  content: '{"title":"Hujan Malam","mood":"galau"}',
-                },
-              },
-            ],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        )
-      );
-    });
-
-    const result = await callOpenRouterStructured({
-      messages: [{ role: "user", content: "hi" }],
-      schema: sampleSchema,
-      models: ["slow-model", "fast-hedge-model"],
-      timeoutMs: 5_000,
-      hedgeAfterMs: 30,
-      fetchFn: fetchMock as unknown as typeof fetch,
-    });
-
-    expect(result.model).toBe("fast-hedge-model");
-    expect(result.data).toEqual({ title: "Hujan Malam", mood: "galau" });
-    expect(result.attempts).toBe(2);
   });
 
   it("throws INTERNAL_ERROR when OPENROUTER_API_KEY is missing", async () => {

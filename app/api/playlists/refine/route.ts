@@ -12,7 +12,7 @@ export async function POST(request: NextRequest) {
   try {
     enforceRateLimit(request, {
       namespace: "playlists:refine",
-      limit: 15,
+      limit: 20,
       windowMs: 60_000,
     });
 
